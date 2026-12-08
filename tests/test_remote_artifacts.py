@@ -31,7 +31,11 @@ from cmk_dev import remote_artifacts as ra
 def make_args(**kwargs: Any) -> Namespace:
     """Namespace with the common (top level) options set to their defaults"""
     defaults: dict[str, Any] = {
+        "base_url": None,
         "domain": "nobackup",
+        "no_verify_ssl": False,
+        "password": None,
+        "username": None,
         "dry_run": False,
         "pretty": False,
         "print_response": False,
@@ -106,6 +110,79 @@ def test_parse_args_defaults(parse: Callable[..., Namespace]) -> None:
     assert args.pulp_dry_run is False
     assert args.pulp_verbose == 0
     assert args.verbose == 0
+
+
+def test_parse_args_password_from_env(
+    parse: Callable[..., Namespace], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(ra.PASSWORD_ENV_VAR, "from-env")
+    assert parse("list", "--repository", "repo").password == "from-env"
+    # an explicitly passed CLI argument still wins
+    assert parse("--password", "from-cli", "list", "--repository", "repo").password == "from-cli"
+
+
+def test_parse_args_password_unset(
+    parse: Callable[..., Namespace], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(ra.PASSWORD_ENV_VAR, raising=False)
+    assert parse("list", "--repository", "repo").password is None
+
+
+def test_parse_args_username_from_env(
+    parse: Callable[..., Namespace], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(ra.USERNAME_ENV_VAR, "env-user")
+    assert parse("list", "--repository", "repo").username == "env-user"
+    # an explicitly passed CLI argument still wins
+    assert parse("--username", "cli-user", "list", "--repository", "repo").username == "cli-user"
+
+
+def test_parse_args_username_unset(
+    parse: Callable[..., Namespace], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(ra.USERNAME_ENV_VAR, raising=False)
+    assert parse("list", "--repository", "repo").username is None
+
+
+def test_redact_command() -> None:
+    cmd = ra._pulp_base_arg(make_args(username="user", password="s3cret"))
+    redacted = ra._redact_command(cmd)
+    assert "s3cret" not in " ".join(redacted)
+    assert f"--password={ra.REDACTED}" in redacted
+    assert "--username=user" in redacted
+    # original command is left untouched
+    assert "--password=s3cret" in cmd
+
+
+def test_redact_args() -> None:
+    args = make_args(password="s3cret")
+    assert "s3cret" not in repr(ra._redact_args(args))
+    assert args.password == "s3cret"
+    assert ra._redact_args(make_args()).password is None
+
+
+def test_run_pulp_failure_does_not_leak_password() -> None:
+    cmd = ra._pulp_base_arg(make_args(password="s3cret")) + ["status"]
+    error = subprocess.CalledProcessError(1, cmd, output=b"out", stderr=b"err")
+    with mock.patch.object(subprocess, "check_output", side_effect=error):
+        with pytest.raises(subprocess.CalledProcessError) as exc_info:
+            ra._run_pulp(cmd)
+    assert "s3cret" not in str(exc_info.value)
+    assert "s3cret" not in repr(exc_info.value.cmd)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is True
+    assert (exc_info.value.returncode, exc_info.value.output, exc_info.value.stderr) == (
+        1,
+        b"out",
+        b"err",
+    )
+
+
+def test_dry_run_log_does_not_leak_password(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("DEBUG", logger=ra.logger.name)
+    ra._fn_orphan_cleanup(make_args(password="s3cret", dry_run=True))
+    assert "Would call" in caplog.text
+    assert "s3cret" not in caplog.text
 
 
 def test_parse_args_verbosity_counts(parse: Callable[..., Namespace]) -> None:
@@ -737,8 +814,15 @@ def test_download_file(tmp_path: Path) -> None:
     ) as get:
         ra._download_file("http://x/a/b.txt", tmp_path, Path("a/b.txt"))
 
-    get.assert_called_once_with("http://x/a/b.txt", stream=True, timeout=30)
+    get.assert_called_once_with("http://x/a/b.txt", stream=True, timeout=30, verify=True)
     assert (tmp_path / "a/b.txt").read_bytes() == b"hello world"
+
+
+def test_download_file_no_verify_ssl(tmp_path: Path) -> None:
+    with mock.patch.object(requests, "get", return_value=FakeResponse([b"ok"])) as get:
+        ra._download_file("http://x/a.txt", tmp_path, Path("a.txt"), verify_ssl=False)
+
+    get.assert_called_once_with("http://x/a.txt", stream=True, timeout=30, verify=False)
 
 
 def test_download_file_dry_run(tmp_path: Path) -> None:
@@ -800,7 +884,8 @@ def test_fn_download_custom_limit_from_cli(
     assert pulp.calls_for("file", "content", "list")[0][-2:] == ["--limit=5", "--label-select=k=v"]
 
 
-def test_fn_download(pulp: FakePulp, tmp_path: Path) -> None:
+@pytest.mark.parametrize("no_verify_ssl", [False, True])
+def test_fn_download(pulp: FakePulp, tmp_path: Path, no_verify_ssl: bool) -> None:
     pulp.set(("file", "distribution", "show"), {"base_url": "https://pulp/content/repo/"})
     pulp.set(
         ("file", "content", "list"),
@@ -811,6 +896,7 @@ def test_fn_download(pulp: FakePulp, tmp_path: Path) -> None:
         labels=[("--label-key", "k"), ("--label-value", "v")],
         out_dir=tmp_path,
         total_download_timeout=30,
+        no_verify_ssl=no_verify_ssl,
     )
 
     with mock.patch.object(ra, "_download_file") as download:
@@ -821,11 +907,13 @@ def test_fn_download(pulp: FakePulp, tmp_path: Path) -> None:
     assert download.call_args_list == [
         mock.call(
             url="https://pulp/content/repo/a/one.txt", download_dir=tmp_path,
-            artifact_filename=Path("a/one.txt"), total_download_timeout=30, dry_run=False,
+            artifact_filename=Path("a/one.txt"), total_download_timeout=30,
+            verify_ssl=not no_verify_ssl, dry_run=False,
         ),
         mock.call(
             url="https://pulp/content/repo/two.txt", download_dir=tmp_path,
-            artifact_filename=Path("two.txt"), total_download_timeout=30, dry_run=False,
+            artifact_filename=Path("two.txt"), total_download_timeout=30,
+            verify_ssl=not no_verify_ssl, dry_run=False,
         ),
     ]  # fmt: skip
 

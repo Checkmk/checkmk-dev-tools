@@ -275,7 +275,9 @@ As of now Pulp is the chosen remote artifacts solution, see [CMK-39753](https://
 
 #### Setup
 
-##### Create a config file
+##### Config file
+
+###### Create
 
 The config file allows several default settings and by that removes the need to always pass the username, password and base url on CLI calls.
 
@@ -296,7 +298,7 @@ pulp \
 
 When running locally on a machine, it might be necessary to disable the SSL
 
-##### Edit config file
+###### Edit
 
 ```bash
 pulp config edit
@@ -308,7 +310,7 @@ pulp config validate
 pulp --refresh-api status
 ```
 
-##### Example config file
+###### Example config file
 
 The file is located at `$HOME/.config/pulp/cli.toml` and looks like
 
@@ -333,7 +335,26 @@ api_version = "v3"
 
 Whenever the config file is changed, run `pulp --refresh-api status` to avoid API caching issues.
 
+##### CLI args
+
+The connection options can be passed as parameters to the CLI if no config file is used.
+
+```bash
+export PULP_USERNAME=admin
+export PULP_PASSWORD=password
+ra \
+    --base-url http://localhost:8080 \
+    [--no-verify-ssl] \
+    ...
+```
+
+Prefer the `PULP_PASSWORD` environment variable over the `--password` argument. A password given as CLI argument is visible to other users in the process list (`ps`) and ends up in the shell history. `--password` takes precedence over `PULP_PASSWORD` if both are given. The username can likewise be set via `PULP_USERNAME`, with `--username` taking precedence.
+
+Note: `ra` still passes the password to the `pulp` subprocess as a command line argument, because `pulp-cli` reads it only from its CLI args or config file. While a `pulp` call is running, its password is visible in the process list. Use the config file to avoid this.
+
 #### Common args
+
+The onwards examples expect a valid config file otherwise the commands need to be extended with the connection options as mentioned above.
 
 The common args for all onwards listed subcommands are
 
@@ -348,7 +369,7 @@ ra \
   <CMD>
 ```
 
-with `--domain` being special as it is able to overwrite the configured value in the pulp config file. Using `--domain "default"` is not recommended as it would store data in a third location which is or is not part of a backup
+With `--domain` being special as it is able to overwrite the configured value in the pulp config file. Using `--domain "default"` is not recommended as it would store data in a third location which is or is not part of a backup.
 
 #### Upload
 

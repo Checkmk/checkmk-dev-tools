@@ -8,6 +8,7 @@
 
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -34,6 +35,9 @@ LIST_LIMIT = 10000
 UNSUPPORTED_LABEL_CHARS_REGEX = r"[^a-zA-Z0-9]"
 TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 BASE_TIME_ZONE = timezone.utc  # datetime.UTC requires Python 3.11+
+PASSWORD_ENV_VAR = "PULP_PASSWORD"
+USERNAME_ENV_VAR = "PULP_USERNAME"
+REDACTED = "***"
 
 class LabelAction(Action):
     # quite complex way of preserving the order of args and values for labels passed as CLI args
@@ -57,6 +61,12 @@ def parse_args() -> Args:
 
     # common option flags
     parser.add_argument(
+        "--base-url",
+        required=False,
+        type=str,
+        help="Pulp API base URL",
+    )
+    parser.add_argument(
         "--domain",
         required=False,
         choices=["backup", "nobackup", "default"],
@@ -68,6 +78,23 @@ def parse_args() -> Args:
         "--dry-run",
         action="store_true",
         help="Don't do anything for real on the local machine like download or upload. GET and Read operations are still performed.",
+    )
+    parser.add_argument(
+        "--no-verify-ssl",
+        required=False,
+        action="store_true",
+        help="Do not verify the SSL certificate of the Pulp server",
+    )
+    parser.add_argument(
+        "--password",
+        required=False,
+        type=str,
+        default=os.environ.get(PASSWORD_ENV_VAR),
+        help=(
+            f"Password on pulp server. Prefer setting the '{PASSWORD_ENV_VAR}' environment "
+            "variable, a password passed as CLI argument is visible in the process list and "
+            "shell history"
+        ),
     )
     parser.add_argument(
         "--pretty",
@@ -92,6 +119,16 @@ def parse_args() -> Args:
         action="count",
         default=0,
         help="Pulp verbose mode (for even more output use -pp)",
+    )
+    parser.add_argument(
+        "--username",
+        required=False,
+        type=str,
+        default=os.environ.get(USERNAME_ENV_VAR),
+        help=(
+            f"Username on pulp server. Can also be set via the '{USERNAME_ENV_VAR}' environment "
+            "variable, the CLI argument takes precedence"
+        ),
     )
     parser.add_argument(
         "-v",
@@ -409,15 +446,47 @@ def _pulp_base_arg(args: Args) -> list[str]:
     return [
         "pulp",
         *([f"--domain={args.domain}"] if args.domain else []),
+        *([f"--username={args.username}"] if args.username else []),
+        *([f"--password={args.password}"] if args.password else []),
+        *([f"--base-url={args.base_url}"] if args.base_url else []),
+        *(["--no-verify-ssl"] if args.no_verify_ssl else []),
         *(["--dry-run"] if args.pulp_dry_run else []),
         *(["-" + "v"*args.pulp_verbose] if args.pulp_verbose else []),
     ]
 
-def _download_file(
+def _redact_command(command: Sequence[str]) -> list[str]:
+    """Copy of a pulp command with the password masked, safe to be logged"""
+    return [
+        f"--password={REDACTED}" if part.startswith("--password=") else part
+        for part in command
+    ]
+
+def _redact_args(args: Args) -> Args:
+    """Copy of the parsed arguments with the password masked, safe to be logged"""
+    redacted = copy(args)
+    if getattr(redacted, "password", None):
+        redacted.password = REDACTED
+    return redacted
+
+def _run_pulp(command: Sequence[str]) -> str:
+    """Run a pulp command without leaking the password via a raised exception"""
+    try:
+        return subprocess.check_output(command).decode("utf-8")
+    except subprocess.CalledProcessError as exc:
+        # the original exception (and its traceback) contains the plain password in 'cmd'
+        raise subprocess.CalledProcessError(
+            returncode=exc.returncode,
+            cmd=_redact_command(command),
+            output=exc.output,
+            stderr=exc.stderr,
+        ) from None
+
+def _download_file(  # noqa: PLR0917
     url: str,
     download_dir: Path,
     artifact_filename: Path,
     total_download_timeout: int = 42,
+    verify_ssl: bool = True,
     dry_run: bool = False,
 ) -> None:
     download_dir_filename = download_dir / artifact_filename
@@ -430,7 +499,7 @@ def _download_file(
                 break
             (download_dir_filename.parent).mkdir(parents=True, exist_ok=True)
             current_dl_duration = 0.0
-            response = requests.get(url, stream=True, timeout=30)
+            response = requests.get(url, stream=True, timeout=30, verify=verify_ssl)
             response.raise_for_status()
             with open(download_dir_filename, mode="wb") as out_file:
                 for chunk in response.iter_content(chunk_size=8192):
@@ -458,12 +527,12 @@ def _download_file(
             )
 
 def _fn_download(args: Args) -> None:
-    distribution_info = subprocess.check_output(_pulp_base_arg(args=args) + [
+    distribution_info = _run_pulp(_pulp_base_arg(args=args) + [
         "file",
         "distribution",
         "show",
         f"--name={args.repository}",
-    ]).decode("utf-8")
+    ])
     distribution_info_json = json.loads(distribution_info)
     logger.debug("Distribution infos: %s", json.dumps(distribution_info_json, indent=4 if args.pretty else None))
 
@@ -479,6 +548,7 @@ def _fn_download(args: Args) -> None:
             download_dir=args.out_dir,
             artifact_filename=artifact_filename,
             total_download_timeout=args.total_download_timeout,
+            verify_ssl=not args.no_verify_ssl,
             dry_run=args.dry_run,
         )
 
@@ -487,14 +557,14 @@ def _fn_list(args: Args, return_result: Literal[True]) -> list[dict[str, Any]]: 
 @overload
 def _fn_list(args: Args, return_result: Literal[False] = False) -> None: ...
 def _fn_list(args: Args, return_result: bool = False) -> list[dict[str, Any]] | None:
-    repo_list_result = subprocess.check_output(_pulp_base_arg(args=args) + [
+    repo_list_result = _run_pulp(_pulp_base_arg(args=args) + [
         "file",
         "repository",
         "content",
         "list",
         f"--limit={getattr(args, 'limit', LIST_LIMIT)}",
         f"--repository={args.repository}",
-    ]).decode("utf-8")
+    ])
     repo_list_result_json: list[dict[str, Any]] = json.loads(repo_list_result)
     logger.debug("Repo list result: %s", json.dumps(repo_list_result_json, indent=4 if args.pretty else None))
 
@@ -542,7 +612,7 @@ def _fn_label(args: Args, set_retention: bool = False, overwrite_labels: bool = 
                 logger.debug("DRY RUN: Set key '%s' with value '%s' for href '%s'", key, val, args.href)
                 continue
 
-            label_message = subprocess.check_output(_pulp_base_arg(args=args) + [
+            label_message = _run_pulp(_pulp_base_arg(args=args) + [
                 "file",
                 "content",
                 "label",
@@ -551,7 +621,7 @@ def _fn_label(args: Args, set_retention: bool = False, overwrite_labels: bool = 
                 f"--value={val}",
                 f"--href={args.href}",
                 # do not use too many identifiers which might be not exclusivly unique
-            ]).decode("utf-8")
+            ])
             if label_message:
                 logger.debug("Label output: %s", label_message)
 
@@ -596,10 +666,10 @@ def _fn_orphan_cleanup(args: Args) -> None:
     ]
 
     if args.dry_run or args.pulp_dry_run:
-        logger.debug("DRY RUN: Would call '%s'", cleanup_command)
+        logger.debug("DRY RUN: Would call '%s'", _redact_command(cleanup_command))
         return
 
-    cleanup_info = subprocess.check_output(cleanup_command).decode("utf-8")
+    cleanup_info = _run_pulp(cleanup_command)
     logger.debug("Cleanup output result: %s", cleanup_info)
 
 def _fn_prune(args: Args) -> None:
@@ -684,13 +754,13 @@ def _fn_query(args: Args, return_result: bool = False) -> list[dict[str, Any]] |
 
     logger.debug("Label selector: %s", label_select_arg)
 
-    file_query_result = subprocess.check_output(_pulp_base_arg(args=args) + [
+    file_query_result = _run_pulp(_pulp_base_arg(args=args) + [
         "file",
         "content",
         "list",
         f"--limit={getattr(args, 'limit', LIST_LIMIT)}",
         f"--label-select={label_select_arg}",
-    ]).decode("utf-8")
+    ])
 
     file_query_result_json: list[dict[str, Any]] = json.loads(file_query_result)
     logger.debug("File query result: %s", json.dumps(file_query_result_json, indent=4 if args.pretty else None))
@@ -728,10 +798,10 @@ def _fn_remove(args: Args) -> None:
     ]
 
     if args.dry_run or args.pulp_dry_run:
-        logger.debug("DRY RUN: Would call '%s'", remove_command)
+        logger.debug("DRY RUN: Would call '%s'", _redact_command(remove_command))
         return
 
-    remove_info = subprocess.check_output(remove_command).decode("utf-8")
+    remove_info = _run_pulp(remove_command)
     logger.debug("Remove output result: %s", remove_info)
 
     if args.schedule_cleanup:
@@ -742,12 +812,12 @@ def _fn_show(args: Args, href: str = "", *, return_result: Literal[True]) -> dic
 @overload
 def _fn_show(args: Args, href: str = "", return_result: Literal[False] = False) -> None: ...
 def _fn_show(args: Args, href: str = "", return_result: bool = False) -> dict[str, Any] | None:
-    file_show_result = subprocess.check_output(_pulp_base_arg(args=args) + [
+    file_show_result = _run_pulp(_pulp_base_arg(args=args) + [
         "file",
         "content",
         "show",
         f"--href={getattr(args, 'href', None) or href}",
-    ]).decode("utf-8")
+    ])
     file_show_result_json: dict[str, Any] = json.loads(file_show_result)
     logger.debug("File show result: %s", json.dumps(file_show_result_json, indent=4 if args.pretty else None))
 
@@ -769,12 +839,12 @@ def _fn_upload(args: Args) -> None:
     ]
 
     if args.dry_run or args.pulp_dry_run:
-        logger.debug("DRY RUN: Would call '%s'", upload_command)
+        logger.debug("DRY RUN: Would call '%s'", _redact_command(upload_command))
         # there is no href of an uploaded file which could be labeled
         logger.debug("DRY RUN: Would set labels: %s", _labels_to_set(args=args, set_retention=True))
         return
 
-    upload_message = subprocess.check_output(upload_command).decode("utf-8")
+    upload_message = _run_pulp(upload_command)
     upload_message_json = json.loads(upload_message)
     logger.debug("Upload output: %s", json.dumps(upload_message_json, indent=4 if args.pretty else None))
 
@@ -791,7 +861,7 @@ def main() -> None:
     args: Args = parse_args()
 
     logger.setLevel(["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"][min(args.verbose, 4)])
-    logger.debug(args)
+    logger.debug(_redact_args(args))
 
     if args.domain == "default":
         logger.warning("Using the default domain can cause unwanted behaviour, data might or might not be part of a backup directory")
