@@ -2,14 +2,19 @@
 
 import json
 import os
+from collections.abc import Iterator
 from pathlib import Path
 from subprocess import check_output
-from typing import Any, Dict, Generator, List
+from types import TracebackType
+from typing import Any, Dict, Generator, List, cast
 from unittest import mock
 
 import pytest
+import requests
+from jenkins import Jenkins
 
-from cmk_dev.jenkins_utils import extract_credentials, filter_by_prefix
+from cmk_dev.ci_artifacts import _download_single_file
+from cmk_dev.jenkins_utils import Build, extract_credentials, filter_by_prefix
 
 CI_ARTIFACTS_COMMAND = "ci-artifacts"
 LOG_COMMAND = ["--log-level", "debug"]
@@ -244,3 +249,89 @@ def test_fetch() -> None:
     }
 
     assert expectation == response
+
+
+class FakeReply:
+    url = "https://ci.example.com/job/some-job/1/artifact/package.deb"
+
+    def __enter__(self) -> "FakeReply":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        pass
+
+    def raise_for_status(self) -> None:
+        pass
+
+    def iter_content(self, chunk_size: int) -> Iterator[bytes]:
+        yield b"package content"
+
+
+class FakeSession:
+    """Stands in for the requests session of a Jenkins client: the first @failures calls of get()
+    raise the given exceptions, the following ones succeed"""
+
+    def __init__(self, failures: List[Exception]) -> None:
+        self.failures = failures
+        self.timeouts: List[object] = []
+
+    def get(self, url: str, **kwargs: Any) -> FakeReply:
+        self.timeouts.append(kwargs.get("timeout"))
+        if self.failures:
+            raise self.failures.pop(0)
+        return FakeReply()
+
+
+def fake_client(session: FakeSession) -> Jenkins:
+    client = mock.Mock(spec=["_session"])
+    client._session = session
+    return cast(Jenkins, client)
+
+
+def some_build() -> Build:
+    return Build(
+        type="WorkflowRun",
+        url="https://ci.example.com/job/some-job/1/",
+        number=1,
+        timestamp=0,
+        duration=0,
+        path_hashes={},
+        artifacts=[],
+        parameters={},
+        causes=[],
+        inProgress=False,
+        result="SUCCESS",
+    )
+
+
+def test_download_single_file_retries_after_read_timeout(tmp_path: Path) -> None:
+    session = FakeSession(failures=[requests.exceptions.ReadTimeout("stalled")])
+
+    downloaded = _download_single_file(
+        client=fake_client(session),
+        build=some_build(),
+        artifact="package.deb",
+        artifact_filename=tmp_path / "package.deb",
+    )
+
+    assert downloaded == "package.deb"
+    assert (tmp_path / "package.deb").read_bytes() == b"package content"
+
+
+def test_download_single_file_requests_with_timeout(tmp_path: Path) -> None:
+    # without a timeout a stalled connection blocks forever instead of raising ReadTimeout
+    session = FakeSession(failures=[])
+
+    _download_single_file(
+        client=fake_client(session),
+        build=some_build(),
+        artifact="package.deb",
+        artifact_filename=tmp_path / "package.deb",
+    )
+
+    assert session.timeouts and None not in session.timeouts

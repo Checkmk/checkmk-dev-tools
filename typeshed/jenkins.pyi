@@ -9,7 +9,12 @@ GenMapArray: TypeAlias = Sequence[GenMapVal]
 GenMap: TypeAlias = Mapping[str, GenMapVal]
 
 class Session:
-    def get(self, url: str, stream: bool = False) -> Response: ...
+    def get(
+        self,
+        url: str,
+        stream: bool = False,
+        timeout: None | float | tuple[float, float] = None,
+    ) -> Response: ...
 
 class Auth:
     username: bytes

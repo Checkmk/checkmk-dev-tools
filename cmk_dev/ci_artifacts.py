@@ -68,6 +68,11 @@ class FetchResult(TypedDict):
 MAX_RETRY_ATTEMPTS = 3
 MAX_SINGLE_FILE_DOWNLOADS = 10  # max number of single files to be downloaded before using archive.zip + decompression
 TEMP_DIR_PREFIX = ".ci-artifacts-"  # prefix of per-invocation temporary directories inside out_dir
+# (connect, read) timeout in seconds for requests sent directly via the Jenkins session, which
+# unlike the python-jenkins API calls have no timeout otherwise. The read timeout applies to each
+# single socket read, not to the whole transfer, so it catches a stalled connection without
+# limiting the size of a download.
+DOWNLOAD_REQUEST_TIMEOUT = (30, 60)
 
 
 def parse_args() -> Args:
@@ -345,11 +350,12 @@ def download_artifacts(
         else:
             raise Fatal("Job has no artifacts!")
 
+    fingerprints = client._session.get(fp_url, timeout=DOWNLOAD_REQUEST_TIMEOUT).json()
     # create new fingerprints from artifact names an fingerprint hashes, keeping their order
     artifact_hashes = dict(
         zip(
             sorted(build.artifacts),
-            (fprint["hash"] for fprint in client._session.get(fp_url).json()["fingerprint"]),
+            (fprint["hash"] for fprint in fingerprints["fingerprint"]),
         )
     )
 
@@ -527,7 +533,9 @@ def _download_single_file(
     for attempts_left in reversed(range(MAX_RETRY_ATTEMPTS + 1)):
         time_start = time.time()
         try:
-            with client._session.get(f"{build.url}artifact/{artifact}", stream=True) as reply:
+            with client._session.get(
+                f"{build.url}artifact/{artifact}", stream=True, timeout=DOWNLOAD_REQUEST_TIMEOUT
+            ) as reply:
                 log().debug("download: %s", artifact)
                 reply.raise_for_status()
                 artifact_filename.parent.mkdir(parents=True, exist_ok=True)
@@ -550,6 +558,7 @@ def _download_single_file(
         except (
             requests.exceptions.ChunkedEncodingError,
             requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
             TimeoutError,
         ) as exc:
             if not attempts_left:
