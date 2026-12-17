@@ -65,6 +65,15 @@ class FetchResult(TypedDict):
     result: None | JobResult
     artifacts: list[str]
 
+
+class UnsuccessfulBuild(Fatal):
+    """An awaited build completed with a result other than SUCCESS"""
+
+    def __init__(self, build: Build) -> None:
+        super().__init__(f"The build we started has result={build.result} ({build.url})")
+        self.result = build.result
+
+
 MAX_RETRY_ATTEMPTS = 3
 MAX_SINGLE_FILE_DOWNLOADS = 10  # max number of single files to be downloaded before using archive.zip + decompression
 TEMP_DIR_PREFIX = ".ci-artifacts-"  # prefix of per-invocation temporary directories inside out_dir
@@ -1426,10 +1435,7 @@ async def await_build(
         log().info("build finished with result=%s", current_build_info.result)
 
     if all([check_result, current_build_info.result != "SUCCESS", not download]):
-        raise Fatal(
-            "The build we started has "
-            f"result={current_build_info.result} ({current_build_info.url})"
-        )
+        raise UnsuccessfulBuild(current_build_info)
 
     if path_hashes and not path_hashes_match(current_build_info.path_hashes, path_hashes):
         raise Fatal(
@@ -1524,9 +1530,12 @@ def main() -> None:
                 log().debug("Stopping ongoing job")
     except Fatal as exc:
         log().error("Fatal exception: %s", exc)
-        print(
-            json.dumps({"err": f"Fatal exception: {exc}"})
-        )  # always return a valid JSON to the caller
+        # always return a valid JSON to the caller
+        response: dict[str, None | str] = {"err": f"Fatal exception: {exc}"}
+        if isinstance(exc, UnsuccessfulBuild):
+            # lets the caller tell FAILURE, UNSTABLE and ABORTED apart
+            response["result"] = exc.result
+        print(json.dumps(response))
         if not args.no_raise:
             raise SystemExit(-1) from exc
 

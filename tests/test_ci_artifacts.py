@@ -13,6 +13,7 @@ import pytest
 import requests
 from jenkins import Jenkins
 
+from cmk_dev import ci_artifacts
 from cmk_dev.ci_artifacts import _download_single_file
 from cmk_dev.jenkins_utils import Build, extract_credentials, filter_by_prefix
 
@@ -335,3 +336,92 @@ def test_download_single_file_requests_with_timeout(tmp_path: Path) -> None:
     )
 
     assert session.timeouts and None not in session.timeouts
+
+
+AWAITED_JOB = "some/folder/some-job"
+AWAITED_BUILD_NUMBER = 42
+
+
+class FakeJenkinsClient:
+    """Stands in for AugmentedJenkinsClient and knows a single completed build"""
+
+    def __init__(self, result: str) -> None:
+        self.result = result
+
+    def __call__(self, **_kwargs: Any) -> "FakeJenkinsClient":
+        return self
+
+    async def __aenter__(self) -> "FakeJenkinsClient":
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        return None
+
+    async def build_info(self, job_full_name: str, build_number: int) -> Build:
+        assert (job_full_name, build_number) == (AWAITED_JOB, AWAITED_BUILD_NUMBER)
+        return Build.model_validate(
+            {
+                "_class": "org.jenkinsci.plugins.workflow.job.WorkflowRun",
+                "number": build_number,
+                "url": f"https://jenkins.url/job/{job_full_name}/{build_number}/",
+                "timestamp": 1_700_000_000_000,
+                "duration": 60_000,
+                "result": self.result,
+                "inProgress": False,
+                "artifacts": [],
+            }
+        )
+
+
+def run_await_result(result: str, *extra_args: str) -> None:
+    argv = [
+        CI_ARTIFACTS_COMMAND,
+        "--credentials",
+        "url_env=JENKINS_URL,username_env=JENKINS_USERNAME,password_env=JENKINS_PASSWORD",
+        "await-result",
+        f"{AWAITED_JOB}:{AWAITED_BUILD_NUMBER}",
+        *extra_args,
+    ]
+    with (
+        mock.patch("sys.argv", argv),
+        mock.patch.object(ci_artifacts, "AugmentedJenkinsClient", FakeJenkinsClient(result)),
+    ):
+        ci_artifacts.main()
+
+
+def test_await_result_reports_success(
+    mock_settings_env_vars: Generator[Dict[str, Any], None, None],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    run_await_result("SUCCESS")
+
+    assert json.loads(capsys.readouterr().out) == {"result": "SUCCESS", "artifacts": None}
+
+
+@pytest.mark.parametrize("result", ["FAILURE", "UNSTABLE", "ABORTED"])
+def test_await_result_no_raise_reports_unsuccessful_result(
+    mock_settings_env_vars: Generator[Dict[str, Any], None, None],
+    capsys: pytest.CaptureFixture[str],
+    result: str,
+) -> None:
+    run_await_result(result, "--no-raise")
+
+    response = json.loads(capsys.readouterr().out)
+    assert response["result"] == result
+    assert f"result={result}" in response["err"]
+
+
+def test_await_result_unsuccessful_exits_non_zero(
+    mock_settings_env_vars: Generator[Dict[str, Any], None, None],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        run_await_result("FAILURE")
+
+    assert exc_info.value.code == -1
+    assert json.loads(capsys.readouterr().out)["result"] == "FAILURE"
